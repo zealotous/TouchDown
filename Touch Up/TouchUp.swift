@@ -68,8 +68,15 @@ class TouchUp: NSObject, ObservableObject {
         let oldScreenList = self.connectedScreens
         self.connectedScreens = TUCScreen.allScreens()
 
-        // a new screen appeared — remember it as the implicit fallback target.
-        if connectedScreens.count > oldScreenList.count {
+        if oldScreenList.isEmpty {
+            // First load at launch. A USB touchscreen is almost always an external panel, so
+            // prefer that as the implicit default instead of letting the built-in display
+            // (which happens to be first in the list) win by accident.
+            self.idOfLastAddedScreen = connectedScreens.last {
+                CGDisplayIsBuiltin(CGDirectDisplayID($0.id)) == 0
+            }?.id ?? connectedScreens.last?.id
+        } else if connectedScreens.count > oldScreenList.count {
+            // a new screen appeared — remember it as the implicit fallback target.
             let new = connectedScreens.first { s in
                 !(oldScreenList.contains(where: {$0.id == s.id}))
             }
@@ -95,6 +102,9 @@ class TouchUp: NSObject, ObservableObject {
         }
 
         let inputMonitoring = IOHIDCheckAccess(kIOHIDRequestTypeListenEvent)
+        if inputMonitoring != kIOHIDAccessTypeGranted {
+            IOHIDRequestAccess(kIOHIDRequestTypeListenEvent)
+        }
         NSLog("TouchDown permissions — accessibility: %@, post events: %@, input monitoring: %@",
               axTrusted ? "granted" : "missing",
               canPostEvents ? "granted" : "missing",
@@ -102,10 +112,12 @@ class TouchUp: NSObject, ObservableObject {
                 : inputMonitoring == kIOHIDAccessTypeDenied ? "denied" : "not determined")
 
         self.isAccessibilityAccessGranted = axTrusted && canPostEvents
+            && inputMonitoring == kIOHIDAccessTypeGranted
     }
     
     func grantAccessibilityAccess() {
         self.touchManager.triggerSystemAccessibilityAccessAlert()
+        IOHIDRequestAccess(kIOHIDRequestTypeListenEvent)
         (NSApp.delegate as? AppDelegate)?.settingsWindow.close()
         self.isAccessibilityAccessGranted = true
     }
@@ -235,6 +247,10 @@ extension TouchUp {
     var newestScreen: TUCScreen? {
         if let id = idOfLastAddedScreen, let screen = connectedScreens.first(where: { $0.id == id }) {
             return screen
+        }
+        // Prefer an external panel over the built-in display for the implicit default.
+        if let external = connectedScreens.last(where: { CGDisplayIsBuiltin(CGDirectDisplayID($0.id)) == 0 }) {
+            return external
         }
         return connectedScreens.last
     }

@@ -16,6 +16,11 @@ import TouchUpCore
 
 class CalibrationOverlay: NSWindow {
 
+    // The overlay is borderless/untitled, so AppKit otherwise refuses to make it key.
+    // It needs key status for the Esc shortcut and so the calibration view is the active window.
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
+
     static func overlay(model: TouchUp,
                         locationID: HIDLocationID,
                         finish: @escaping (DigitizerCalibration?) -> Void) -> CalibrationOverlay {

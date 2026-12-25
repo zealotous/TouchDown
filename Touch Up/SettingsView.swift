@@ -17,7 +17,7 @@ struct SettingsView: View {
             VStack(alignment: .leading, spacing: 6) {
                 Text("Welcome to TouchDown")
                     .font(.largeTitle)
-                Text("TouchDown converts USB HID data from any Windows certified touchscreen to mouse events.\nInjecting mouse events requires access to accessibility APIs. You can allow this by clicking the button below.")
+                Text("TouchDown converts USB HID data from any Windows certified touchscreen to mouse events.\nReading touches requires Input Monitoring access and injecting mouse events requires Accessibility access. Allow both in System Settings → Privacy & Security, then quit and reopen TouchDown.")
             }
             
             HStack {

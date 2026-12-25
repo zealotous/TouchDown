@@ -13,6 +13,7 @@
 #include <IOKit/hid/IOHIDManager.h>
 
 #include <CoreGraphics/CoreGraphics.h>
+#include <dispatch/dispatch.h>
 
 #pragma mark - Per-Device State
 
@@ -736,6 +737,240 @@ static CFIndex CountContactCollections(IOHIDDeviceRef dev) {
 
 
 
+#pragma mark - Companion Pointer Suppression
+
+// A combo touchscreen exposes a Generic Desktop mouse/pointer interface next to the real
+// touchscreen interface, under the same USB locationID. macOS opens that fallback as an
+// absolute mouse on the primary display, so every touch also clicks the built-in screen.
+// Seizing a single IOHIDDevice directly is not enough on DriverKit HID devices: the system
+// event service can keep receiving reports. A dedicated IOHIDManager opened with
+// kIOHIDOptionsTypeSeizeDevice does take exclusive ownership, so use one matched narrowly
+// to this touchscreen's own vendor/product/locationID and Generic Desktop Mouse/Pointer.
+// The built-in trackpad, real mice, and the touchscreen's Digitizer interface are untouched.
+
+static IOHIDManagerRef gCompanionManager = NULL;
+static int gCompanionManagerGeneration = 0;
+
+// WCH 27C0:0859 ("wch.cn TouchScreen", used by many portable touchscreens) exposes its
+// touches only on the Generic Desktop Mouse interface as a 7-byte absolute report:
+//   [0]=report ID 7, [1]=tip switch, [2..3]=X (0…16383), [4..5]=Y (0…9599), [6]=wheel
+// Its Digitizer/Touch Screen interface is enumerated but never reports touches. When that
+// mouse interface is matched below we therefore feed its reports into the touch manager as
+// single-finger touches instead of discarding them.
+#define kWCHVendorID 0x27C0
+#define kWCHProductID 0x0859
+#define kWCHTouchReportID 7
+#define kWCHTouchReportLength 7
+#define kWCHRawXMax 16383.0
+#define kWCHRawYMax 9599.0
+
+typedef struct {
+    Boolean active;
+    uint32_t locationID;
+    Boolean isWCHTouch;
+    IOHIDDeviceRef device;
+    uint8_t reportBuffer[256];
+} CompanionDevice;
+
+static CompanionDevice gCompanionDevices[kMaxTouchscreens * 2];
+
+static void HandleWCHInputReport(void *context, IOReturn result, void *sender,
+                                 IOHIDReportType type, uint32_t reportID,
+                                 uint8_t *report, CFIndex reportLength) {
+    CompanionDevice *companion = (CompanionDevice *)context;
+    if (!companion || !companion->active || !companion->isWCHTouch) return;
+    if (result != kIOReturnSuccess || type != kIOHIDReportTypeInput) return;
+    if (reportID != kWCHTouchReportID || reportLength < kWCHTouchReportLength) return;
+
+    Boolean isDown = report[1] != 0;
+    int rawX = (int)report[2] | ((int)report[3] << 8);
+    int rawY = (int)report[4] | ((int)report[5] << 8);
+
+    CGFloat x = rawX / kWCHRawXMax;
+    CGFloat y = rawY / kWCHRawYMax;
+    if (x < 0) x = 0; else if (x > 1) x = 1;
+    if (y < 0) y = 0; else if (y > 1) y = 1;
+
+    TouchInputManagerUpdateTouchPosition(gTouchManager, companion->locationID, 0, x, y,
+                                         isDown ? 1 : 0, 1);
+    TouchInputManagerDidProcessReport(gTouchManager, companion->locationID);
+}
+
+static CompanionDevice *CompanionForDevice(IOHIDDeviceRef device) {
+    for (int i = 0; i < kMaxTouchscreens * 2; i++) {
+        if (gCompanionDevices[i].active && gCompanionDevices[i].device == device) {
+            return &gCompanionDevices[i];
+        }
+    }
+    return NULL;
+}
+
+static void HandleCompanionDeviceMatched(void *context, IOReturn result, void *sender,
+                                         IOHIDDeviceRef device) {
+    if (!device || CompanionForDevice(device)) return;
+
+    CompanionDevice *slot = NULL;
+    for (int i = 0; i < kMaxTouchscreens * 2; i++) {
+        if (!gCompanionDevices[i].active) {
+            slot = &gCompanionDevices[i];
+            break;
+        }
+    }
+    if (!slot) return;
+    memset(slot, 0, sizeof(*slot));
+
+    CFNumberRef locRef = IOHIDDeviceGetProperty(device, CFSTR(kIOHIDLocationIDKey));
+    CFNumberRef pageRef = IOHIDDeviceGetProperty(device, CFSTR(kIOHIDPrimaryUsagePageKey));
+    CFNumberRef usageRef = IOHIDDeviceGetProperty(device, CFSTR(kIOHIDPrimaryUsageKey));
+    CFNumberRef vidRef = IOHIDDeviceGetProperty(device, CFSTR(kIOHIDVendorIDKey));
+    CFNumberRef pidRef = IOHIDDeviceGetProperty(device, CFSTR(kIOHIDProductIDKey));
+    uint32_t loc = 0;
+    long page = 0, usage = 0;
+    int vid = 0, pid = 0;
+    if (locRef) CFNumberGetValue(locRef, kCFNumberSInt32Type, &loc);
+    if (pageRef) CFNumberGetValue(pageRef, kCFNumberLongType, &page);
+    if (usageRef) CFNumberGetValue(usageRef, kCFNumberLongType, &usage);
+    if (vidRef) CFNumberGetValue(vidRef, kCFNumberIntType, &vid);
+    if (pidRef) CFNumberGetValue(pidRef, kCFNumberIntType, &pid);
+
+    slot->active = TRUE;
+    slot->locationID = loc;
+    slot->device = device;
+    slot->isWCHTouch = (vid == kWCHVendorID && pid == kWCHProductID &&
+                        page == kHIDPage_GenericDesktop && usage == kHIDUsage_GD_Mouse);
+    if (!slot->isWCHTouch) return;   // still seized by the manager, just not parsed
+
+    IOHIDDeviceRegisterInputReportCallback(device, slot->reportBuffer,
+                                           sizeof(slot->reportBuffer),
+                                           HandleWCHInputReport, slot);
+}
+
+static void HandleCompanionDeviceRemoved(void *context, IOReturn result, void *sender,
+                                         IOHIDDeviceRef device) {
+    CompanionDevice *companion = CompanionForDevice(device);
+    if (companion) memset(companion, 0, sizeof(*companion));
+}
+
+static void RegisterMatchedCompanionDevices(void) {
+    if (!gCompanionManager) return;
+    CFSetRef devices = IOHIDManagerCopyDevices(gCompanionManager);
+    if (!devices) return;
+    CFIndex count = CFSetGetCount(devices);
+    if (count > 0) {
+        const void **values = calloc((size_t)count, sizeof(void *));
+        if (values) {
+            CFSetGetValues(devices, values);
+            for (CFIndex i = 0; i < count; i++) {
+                HandleCompanionDeviceMatched(NULL, kIOReturnSuccess, NULL,
+                                             (IOHIDDeviceRef)values[i]);
+            }
+            free(values);
+        }
+    }
+    CFRelease(devices);
+}
+
+static void CloseCompanionManager(void) {
+    gCompanionManagerGeneration++;   // invalidates any pending open retry
+    memset(gCompanionDevices, 0, sizeof(gCompanionDevices));
+    if (!gCompanionManager) return;
+
+    IOHIDManagerClose(gCompanionManager, kIOHIDOptionsTypeNone);
+    if (gRunLoopRef) {
+        IOHIDManagerUnscheduleFromRunLoop(gCompanionManager, gRunLoopRef, kCFRunLoopCommonModes);
+    }
+    CFRelease(gCompanionManager);
+    gCompanionManager = NULL;
+}
+
+static CFMutableDictionaryRef CreateCompanionMatchingDictionary(uint32_t locationID,
+                                                                 int vendorID, int productID,
+                                                                 UInt32 usage) {
+    CFMutableDictionaryRef match = CFDictionaryCreateMutable(
+        kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    UInt32 page = kHIDPage_GenericDesktop;
+    int loc = (int)locationID;
+    CFNumberRef pageRef = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &page);
+    CFNumberRef usageRef = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &usage);
+    CFNumberRef vendorRef = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &vendorID);
+    CFNumberRef productRef = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &productID);
+    CFNumberRef locationRef = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &loc);
+    CFDictionarySetValue(match, CFSTR(kIOHIDDeviceUsagePageKey), pageRef);
+    CFDictionarySetValue(match, CFSTR(kIOHIDDeviceUsageKey), usageRef);
+    CFDictionarySetValue(match, CFSTR(kIOHIDVendorIDKey), vendorRef);
+    CFDictionarySetValue(match, CFSTR(kIOHIDProductIDKey), productRef);
+    CFDictionarySetValue(match, CFSTR(kIOHIDLocationIDKey), locationRef);
+    CFRelease(pageRef);
+    CFRelease(usageRef);
+    CFRelease(vendorRef);
+    CFRelease(productRef);
+    CFRelease(locationRef);
+    return match;
+}
+
+static void OpenCompanionManagerWithRetry(int generation, int attempt) {
+    if (!gCompanionManager || generation != gCompanionManagerGeneration) return;
+
+    IOReturn result = IOHIDManagerOpen(gCompanionManager, kIOHIDOptionsTypeSeizeDevice);
+    if (result == kIOReturnSuccess) {
+        RegisterMatchedCompanionDevices();
+        return;
+    }
+
+    // A sibling interface may not be ready for exclusive access immediately after enumeration.
+    if (attempt < 3) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            OpenCompanionManagerWithRetry(generation, attempt + 1);
+        });
+    } else {
+        fprintf(stderr, "Could not seize touchscreen pointer fallback interfaces: 0x%08x\n", result);
+    }
+}
+
+/// Rebuilds the companion manager for the currently registered touchscreens. Call after a
+/// touchscreen is accepted, removed, or swapped, and when the main manager is closed.
+static void RebuildCompanionManager(void) {
+    CloseCompanionManager();
+
+    if (gDeviceCount == 0) return;
+
+    CFMutableArrayRef matches = CFArrayCreateMutable(kCFAllocatorDefault, 0, &kCFTypeArrayCallBacks);
+    for (int i = 0; i < gDeviceCount; i++) {
+        if (!gDevices[i].isActive || !gDevices[i].device) continue;
+
+        CFNumberRef vendorRef = IOHIDDeviceGetProperty(gDevices[i].device, CFSTR(kIOHIDVendorIDKey));
+        CFNumberRef productRef = IOHIDDeviceGetProperty(gDevices[i].device, CFSTR(kIOHIDProductIDKey));
+        int vendorID = 0, productID = 0;
+        if (vendorRef) CFNumberGetValue(vendorRef, kCFNumberIntType, &vendorID);
+        if (productRef) CFNumberGetValue(productRef, kCFNumberIntType, &productID);
+        if (vendorID == 0 || productID == 0) continue;
+
+        CFDictionaryRef mouse = CreateCompanionMatchingDictionary(
+            gDevices[i].locationID, vendorID, productID, kHIDUsage_GD_Mouse);
+        CFDictionaryRef pointer = CreateCompanionMatchingDictionary(
+            gDevices[i].locationID, vendorID, productID, kHIDUsage_GD_Pointer);
+        CFArrayAppendValue(matches, mouse);
+        CFArrayAppendValue(matches, pointer);
+        CFRelease(mouse);
+        CFRelease(pointer);
+    }
+
+    if (CFArrayGetCount(matches) == 0) {
+        CFRelease(matches);
+        return;
+    }
+
+    gCompanionManager = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
+    IOHIDManagerSetDeviceMatchingMultiple(gCompanionManager, matches);
+    CFRelease(matches);
+    IOHIDManagerRegisterDeviceMatchingCallback(gCompanionManager, HandleCompanionDeviceMatched, NULL);
+    IOHIDManagerRegisterDeviceRemovalCallback(gCompanionManager, HandleCompanionDeviceRemoved, NULL);
+    IOHIDManagerScheduleWithRunLoop(gCompanionManager, CFRunLoopGetMain(), kCFRunLoopCommonModes);
+
+    OpenCompanionManagerWithRetry(gCompanionManagerGeneration, 0);
+}
+
 // Allocates device state and wires up the queue + input callbacks for an interface we've
 // decided to treat as the active touchscreen. The callback context is the device ref so
 // callbacks resolve to the right per-interface state even when locationIDs collide.
@@ -792,6 +1027,7 @@ static void Handle_DeviceMatchingCallback(
 
     if (existing == NULL) {
         if (RegisterTouchDevice(inIOHIDDeviceRef, locationID, contactCount)) {
+            RebuildCompanionManager();
             TouchInputManagerDidConnectTouchscreen(gTouchManager, locationID);
         }
     } else if (contactCount > existing->contactCollectionCount) {
@@ -803,7 +1039,9 @@ static void Handle_DeviceMatchingCallback(
         IOHIDDeviceRef oldDev = existing->device;
         IOHIDDeviceRegisterInputValueCallback(oldDev, NULL, NULL);
         DeallocateDeviceState(oldDev);
-        RegisterTouchDevice(inIOHIDDeviceRef, locationID, contactCount);
+        if (RegisterTouchDevice(inIOHIDDeviceRef, locationID, contactCount)) {
+            RebuildCompanionManager();
+        }
     } else {
         printf("Ignoring secondary interface for 0x%08x (%ld <= %ld contact collections)\n",
                locationID, contactCount, existing->contactCollectionCount);
@@ -832,6 +1070,7 @@ static void Handle_RemovalCallback(
     printf("Touchscreen disconnected with locationID: 0x%08x\n", locationID);
 
     DeallocateDeviceState(inIOHIDDeviceRef);
+    RebuildCompanionManager();
 
     TouchInputManagerDidDisconnectTouchscreen(gTouchManager, locationID);
 }   // Handle_RemovalCallback
@@ -936,6 +1175,7 @@ void CloseHIDManager(void) {
         DeallocateDeviceState(gDevices[0].device);
         TouchInputManagerDidDisconnectTouchscreen(gTouchManager, locationID);
     }
+    CloseCompanionManager();
 
     IOHIDManagerUnscheduleFromRunLoop(gHidManager, gRunLoopRef, kCFRunLoopCommonModes);
     IOHIDManagerClose(gHidManager, kIOHIDOptionsTypeNone);

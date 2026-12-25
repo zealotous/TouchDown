@@ -11,7 +11,16 @@
 @interface TUCScreen ()
 + (nullable NSScreen *)systemScreenForDisplayID:(CGDirectDisplayID)displayID;
 - (nullable NSString *)edidNameForDisplayID:(CGDirectDisplayID)displayID;
+- (NSString *)fallbackNameForDisplayID:(CGDirectDisplayID)displayID;
 @end
+
+/// Returns the trimmed string, or nil when the value is not a string or is blank.
+static NSString *TUCNonEmptyString(id value) {
+    if (![value isKindOfClass:[NSString class]]) return nil;
+    NSString *trimmed = [(NSString *)value stringByTrimmingCharactersInSet:
+                         [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    return trimmed.length > 0 ? trimmed : nil;
+}
 
 @implementation TUCScreen
 
@@ -42,17 +51,21 @@
 
         // The name belongs to this exact panel. Prefer its own NSScreen's localized name,
         // but a hardware-mirrored secondary has no NSScreen — fall back to its EDID product
-        // name (read by display ID, independent of mirroring), then to a generic label.
+        // name (read by display ID, independent of mirroring), then to a descriptive label.
+        // Some panels (especially generic external touchscreens) report an empty localized
+        // name and an all-empty EDID name map, so treat empty strings as missing too.
         NSScreen *ownScreen = [TUCScreen systemScreenForDisplayID:displayID];
+        NSString *name = nil;
         if (@available(macOS 10.15, *)) {
-            self.name = ownScreen.localizedName;
+            name = ownScreen.localizedName;
         }
-        if (self.name == nil) {
-            self.name = [self edidNameForDisplayID:displayID];
+        if (name.length == 0) {
+            name = [self edidNameForDisplayID:displayID];
         }
-        if (self.name == nil) {
-            self.name = [NSString stringWithFormat:@"Display %u", displayID];
+        if (name.length == 0) {
+            name = [self fallbackNameForDisplayID:displayID];
         }
+        self.name = name;
 
         // Logical layout comes from the backing NSScreen. A hardware-mirrored secondary
         // panel has no NSScreen of its own — it shows the master's content — so fall back
@@ -117,17 +130,37 @@
     NSDictionary *info = (__bridge_transfer NSDictionary *)createInfo(displayID);
     id productNames = info[@"DisplayProductName"];
 
-    if ([productNames isKindOfClass:[NSString class]]) {
-        return productNames;
+    NSString *direct = TUCNonEmptyString(productNames);
+    if (direct) {
+        return direct;
     }
     if ([productNames isKindOfClass:[NSDictionary class]]) {
         // A locale -> name map. Prefer the current locale, then English, then anything.
+        // Generic panels fill every slot with an empty string, so skip blank values.
         NSDictionary<NSString *, NSString *> *names = productNames;
-        return names[[[NSLocale currentLocale] localeIdentifier]]
-            ?: names[@"en_US"]
-            ?: names.allValues.firstObject;
+        for (id candidate in @[names[[[NSLocale currentLocale] localeIdentifier]] ?: @"",
+                               names[@"en_US"] ?: @"",
+                               names[@"en"] ?: @""]) {
+            NSString *name = TUCNonEmptyString(candidate);
+            if (name) return name;
+        }
+        for (id candidate in names.allValues) {
+            NSString *name = TUCNonEmptyString(candidate);
+            if (name) return name;
+        }
     }
     return nil;
+}
+
+/// Human-readable label for panels whose EDID has no product name at all.
+- (NSString *)fallbackNameForDisplayID:(CGDirectDisplayID)displayID {
+    NSString *kind = CGDisplayIsBuiltin(displayID) ? @"Built-in Display" : @"External Display";
+    if (self.nativeResolution.width > 0 && self.nativeResolution.height > 0) {
+        return [NSString stringWithFormat:@"%@ #%u (%lu×%lu)", kind, displayID,
+                (unsigned long)self.nativeResolution.width,
+                (unsigned long)self.nativeResolution.height];
+    }
+    return [NSString stringWithFormat:@"%@ #%u", kind, displayID];
 }
 
 + (nullable NSScreen *)systemScreenForDisplayID:(CGDirectDisplayID)displayID {

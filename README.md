@@ -8,7 +8,7 @@ TouchDown is a fork of [Touch Up](https://github.com/shueber/Touch-Up) by Sebast
 
 1. Download `TouchDown.app` from the [latest release](https://github.com/LoopyDev/TouchDown/releases) and move it to your Applications folder.
 2. Open it. TouchDown isn't signed by Apple, so macOS blocks the first launch. Go to **System Settings → Privacy & Security**, scroll down and click **Open Anyway**. On macOS 14 and earlier you can also right-click the app and choose **Open**.
-3. When asked, turn TouchDown on in **System Settings → Privacy & Security → Accessibility**. Then quit TouchDown from its menu bar icon and open it again.
+3. When asked, turn TouchDown on in **System Settings → Privacy & Security → Accessibility** and **Input Monitoring**. Then quit TouchDown from its menu bar icon and open it again.
 4. Plug in your touchscreen and touch it.
 
 Requires macOS 12 or later. To start TouchDown automatically, add it under **System Settings → General → Login Items**.
@@ -26,6 +26,8 @@ TouchDown lives in the menu bar. Under **Settings** you can change these gesture
 - **Calibrate** it, if touches land beside your finger: touch and hold five targets, try the result, then save
 
 Settings stay with the touchscreen, even if you plug it into a different USB port.
+
+Displays with no hardware name (common on generic portable touchscreens) are listed as **External Display** instead of appearing blank. Touchscreens using the WCH `27C0:0859` controller (sold under several brands as portable/secondary panels) report single-finger touch through a mouse-style HID interface instead of their digitizer interface; TouchDown reads that interface directly for taps, drags, scrolling and calibration, and prevents macOS from sending the same touches to the built-in display. Those panels do not expose multi-touch, so pinch and two-finger gestures are unavailable there.
 
 ## Troubleshooting
 
