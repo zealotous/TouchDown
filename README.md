@@ -18,6 +18,7 @@ Requires macOS 12 or later. To start TouchDown automatically, add it under **Sys
 - **Tap** to click; rest one finger and **tap with a second** to right-click
 - **Swipe** to scroll, **rest your finger, then move** to drag
 - **Pinch** to zoom
+- Set **On Finger Drag** in Settings to **Move Cursor** if you want the pointer to follow your finger directly instead of scrolling
 
 TouchDown lives in the menu bar. Under **Settings** you can change these gestures and, for each connected touchscreen:
 
@@ -27,7 +28,7 @@ TouchDown lives in the menu bar. Under **Settings** you can change these gesture
 
 Settings stay with the touchscreen, even if you plug it into a different USB port.
 
-Displays with no hardware name (common on generic portable touchscreens) are listed as **External Display** instead of appearing blank. Touchscreens using the WCH `27C0:0859` controller (sold under several brands as portable/secondary panels) report single-finger touch through a mouse-style HID interface instead of their digitizer interface; TouchDown reads that interface directly for taps, drags, scrolling and calibration, and prevents macOS from sending the same touches to the built-in display. Those panels do not expose multi-touch, so pinch and two-finger gestures are unavailable there.
+Displays with no hardware name (common on generic portable touchscreens) are listed as **External Display** instead of appearing blank. Touchscreens using the WCH `27C0:0859` controller (sold under several brands as portable/secondary panels) contain a 10-finger multitouch digitizer, but the controller firmware only streams those multitouch reports to hosts whose USB enumeration looks like Windows. macOS's USB stack does not match that fingerprint, so on macOS the controller falls back to a single-touch mouse-style HID interface. TouchDown reads that interface directly for taps, drags, scrolling and calibration, and prevents macOS from sending the same touches to the built-in display. On macOS those panels therefore effectively provide single-touch input; pinch and two-finger gestures are unavailable. See [tinyusb issue #4346](https://github.com/hathach/tinyusb/issues/4346) and [xeneon-edge-multitouch-macos](https://github.com/Myseri/xeneon-edge-multitouch-macos) for the USB-level investigation.
 
 ## Troubleshooting
 
